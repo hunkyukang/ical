@@ -362,6 +362,17 @@ class GenericStore(Generic[_T]):
         recurrence_id: str | None = None,
         recurrence_range: Range = Range.NONE,
     ) -> _T | None:
+        # Deleting a single instance at a RANGE=THISANDFUTURE override's boundary
+        # must leave the THISANDFUTURE override intact for subsequent instances;
+        # the master's EXDATE suppresses the single boundary occurrence.
+        if (
+            recurrence_id
+            and recurrence_range == Range.NONE
+            and store_item.recurrence_id is not None
+            and store_item.recurrence_id.range == Range.THIS_AND_FUTURE
+        ):
+            return None
+
         # Deleting all instances in the series, a standalone override, or the
         # first instance of a recurring segment with Range.THIS_AND_FUTURE.
         if (
@@ -457,16 +468,27 @@ class GenericStore(Generic[_T]):
             return
 
         if recurrence_range == Range.NONE:
-            # Prefer an existing standalone override over the master series so
-            # re-editing an override updates it in place without creating duplicates.
-            target = next(
+            # Prefer an existing single-instance override over the master series
+            # so re-editing an override updates it in place without creating
+            # duplicates. Never edit a RANGE=THISANDFUTURE override in place on
+            # a Range.NONE edit, since that would mutate all future instances.
+            single_override = next(
                 (
                     (idx, itm)
                     for idx, itm in matched
-                    if itm.recurrence_id is not None and not itm.recurring
+                    if itm.recurrence_id is not None
+                    and itm.recurrence_id.range != Range.THIS_AND_FUTURE
+                    and not itm.recurring
                 ),
-                matched[0],
+                None,
             )
+            if single_override is not None:
+                target = single_override
+            else:
+                target = next(
+                    ((idx, itm) for idx, itm in matched if itm.recurring),
+                    matched[0],
+                )
             self._edit_single_instance(target[0], target[1], item, recurrence_id)
             return
 
@@ -559,10 +581,25 @@ class GenericStore(Generic[_T]):
     ) -> None:
         """Apply a Range.NONE edit: update an override in place or fork a new one."""
         partial_update, update = _base_update(store_item, item)
-        # Single-instance overrides never carry recurrence properties.
-        update["rrule"] = None
-        update["rdate"] = []
-        update["exdate"] = []
+        # Changing the recurrence rule of a single instance in a recurring series
+        # (or on a single-instance override) is not allowed.
+        if item.rrule:
+            rrule_changed = (
+                store_item.rrule is None
+                or item.rrule.as_rrule_str() != store_item.rrule.as_rrule_str()
+            )
+            if (store_item.recurring and rrule_changed) or (
+                store_item.recurrence_id is not None and not store_item.recurring
+            ):
+                raise self._exc(
+                    f"Can't update single instance with rrule (rrule={item.rrule})"
+                )
+
+        if store_item.recurring or store_item.recurrence_id is not None:
+            # Single-instance overrides never carry recurrence properties.
+            update["rrule"] = None
+            update["rdate"] = []
+            update["exdate"] = []
         if store_item.recurring:
             update["uid"] = store_item.uid
             update["recurrence_id"] = aligned_recurrence_id(
@@ -576,17 +613,6 @@ class GenericStore(Generic[_T]):
         elif partial_update.get("dtstart") is not None:
             update.update(
                 shift_end_or_due(store_item, partial_update["dtstart"], partial_update)
-            )
-
-        # Changing the recurrence rule of a single item in the middle of the series
-        # is not allowed. It is allowed to convert a single instance item to recurring.
-        if (
-            item.rrule
-            and store_item.rrule
-            and item.rrule.as_rrule_str() != store_item.rrule.as_rrule_str()
-        ):
-            raise self._exc(
-                f"Can't update single instance with rrule (rrule={item.rrule})"
             )
 
         new_item, new_timezones = self._finalize_item(
@@ -688,6 +714,12 @@ class GenericStore(Generic[_T]):
                     update["rrule"] = eff_rrule.model_copy(update={"count": new_count})
 
         if not store_item.recurring or store_item.dtstart is None or split_dt is None:
+            if not store_item.recurring and partial_update.get("dtstart") is not None:
+                update.update(
+                    shift_end_or_due(
+                        store_item, partial_update["dtstart"], partial_update
+                    )
+                )
             new_item, new_timezones = self._finalize_item(
                 cast(_T, store_item.copy_and_validate(update=update))
             )
